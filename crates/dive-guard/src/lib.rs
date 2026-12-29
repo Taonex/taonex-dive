@@ -11,6 +11,7 @@
 //! 5. `AuditRing` — bounded in-memory ring buffer logging metadata only (zero text/pixels).
 
 use std::collections::{HashMap, VecDeque};
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -141,6 +142,192 @@ impl TakeoverLease {
     }
 }
 
+pub const ADDR_REDACTED: &str = "[ADDR-REDACTED]";
+
+fn is_valid_ipv4_literal(s: &str) -> bool {
+    let mut parts = s.split('.');
+    let mut count = 0usize;
+    for part in &mut parts {
+        count += 1;
+        if count > 4 || part.is_empty() || part.len() > 3 {
+            return false;
+        }
+        if part.len() > 1 && part.starts_with('0') {
+            return false;
+        }
+        if !part.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+    }
+    count == 4 && s.parse::<Ipv4Addr>().is_ok()
+}
+
+fn is_valid_ipv6_base(s: &str) -> bool {
+    s.contains(':') && s.bytes().any(|b| b.is_ascii_hexdigit()) && s.parse::<Ipv6Addr>().is_ok()
+}
+
+fn try_match_bracketed_ipv6(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'[') {
+        return None;
+    }
+    let limit = (start + 66).min(bytes.len());
+    let mut end = start + 1;
+    while end < limit && bytes[end] != b']' {
+        let b = bytes[end];
+        if !(b.is_ascii_hexdigit() || b == b':' || b == b'.' || b == b'%' || b == b'-' || b == b'_')
+        {
+            // allow alphanumeric zone IDs after '%'
+            if !b.is_ascii_alphanumeric() {
+                return None;
+            }
+        }
+        end += 1;
+    }
+    if end >= limit || bytes[end] != b']' {
+        return None;
+    }
+    let inner = std::str::from_utf8(&bytes[start + 1..end]).ok()?;
+    let base = match inner.split_once('%') {
+        Some((b, zone)) => {
+            if zone.is_empty()
+                || !zone
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+            {
+                return None;
+            }
+            b
+        }
+        None => inner,
+    };
+    if is_valid_ipv6_base(base) {
+        Some(end + 1)
+    } else {
+        None
+    }
+}
+
+fn try_match_ipv6(bytes: &[u8], start: usize) -> Option<usize> {
+    let first = *bytes.get(start)?;
+    if !(first.is_ascii_hexdigit() || first == b':') {
+        return None;
+    }
+    let mut end = start;
+    while end < bytes.len()
+        && (bytes[end].is_ascii_hexdigit() || bytes[end] == b':' || bytes[end] == b'.')
+    {
+        end += 1;
+    }
+    if end == start {
+        return None;
+    }
+    // Check optional %zone suffix immediately following the address body
+    let (has_zone, zone_end) = if bytes.get(end) == Some(&b'%') {
+        let mut z = end + 1;
+        while z < bytes.len()
+            && (bytes[z].is_ascii_alphanumeric() || bytes[z] == b'-' || bytes[z] == b'_')
+        {
+            z += 1;
+        }
+        if z > end + 1 {
+            (true, z)
+        } else {
+            (false, end)
+        }
+    } else {
+        (false, end)
+    };
+
+    let candidate_end = if has_zone {
+        // Next byte after zone must not be alphanumeric
+        if zone_end < bytes.len() && bytes[zone_end].is_ascii_alphanumeric() {
+            return None;
+        }
+        let base = std::str::from_utf8(&bytes[start..end]).ok()?;
+        return is_valid_ipv6_base(base).then_some(zone_end);
+    } else {
+        // If followed directly by non-hex alphanumeric (e.g. `2001:db8::1z`), reject
+        if end < bytes.len() && bytes[end].is_ascii_alphanumeric() {
+            return None;
+        }
+        end
+    };
+
+    // Trim trailing sentence punctuation (`.` or single trailing `:` not part of `::`)
+    let mut trim_end = candidate_end;
+    while trim_end > start && bytes[trim_end - 1] == b'.' {
+        trim_end -= 1;
+    }
+    if trim_end > start
+        && bytes[trim_end - 1] == b':'
+        && !(trim_end >= start + 2 && bytes[trim_end - 2] == b':')
+    {
+        trim_end -= 1;
+    }
+    let base = std::str::from_utf8(&bytes[start..trim_end]).ok()?;
+    is_valid_ipv6_base(base).then_some(trim_end)
+}
+
+fn try_match_ipv4(bytes: &[u8], start: usize) -> Option<usize> {
+    if !bytes.get(start)?.is_ascii_digit() {
+        return None;
+    }
+    let mut end = start;
+    while end < bytes.len() && (bytes[end].is_ascii_digit() || bytes[end] == b'.') {
+        end += 1;
+    }
+    if end < bytes.len() && bytes[end].is_ascii_alphanumeric() {
+        return None;
+    }
+    // Trim trailing sentence dot(s) (e.g. "Connected to 10.0.0.5.")
+    let mut trim_end = end;
+    while trim_end > start && bytes[trim_end - 1] == b'.' {
+        trim_end -= 1;
+    }
+    // Reject if trimmed dot belonged to a longer dotted sequence like 1.2.3.4.5
+    if trim_end < bytes.len()
+        && bytes[trim_end] == b'.'
+        && trim_end + 1 < bytes.len()
+        && bytes[trim_end + 1].is_ascii_digit()
+    {
+        return None;
+    }
+    let candidate = std::str::from_utf8(&bytes[start..trim_end]).ok()?;
+    is_valid_ipv4_literal(candidate).then_some(trim_end)
+}
+
+/// Scrubs valid IPv4 and IPv6 literals from user-facing UI metadata with `[ADDR-REDACTED]`.
+///
+/// Preserves normal version strings (`v1.2.3`, `10.20.30`), dates (`2026-12-29`),
+/// timestamps (`12:34:56`), and Rust/C++ scope separators (`std::fmt::Debug`).
+pub fn scrub_network_addresses(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(end) = try_match_bracketed_ipv6(bytes, i) {
+            out.push_str(ADDR_REDACTED);
+            i = end;
+            continue;
+        }
+        let prev_ok = i == 0
+            || (!bytes[i - 1].is_ascii_alphanumeric()
+                && bytes[i - 1] != b'.'
+                && bytes[i - 1] != b':');
+        if prev_ok {
+            if let Some(end) = try_match_ipv6(bytes, i).or_else(|| try_match_ipv4(bytes, i)) {
+                out.push_str(ADDR_REDACTED);
+                i = end;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 /// 3. Scope firewall enforcing company-PC `AppScoped` isolation and password redaction.
 #[derive(Debug, Clone)]
 pub struct ScopeFirewall {
@@ -198,6 +385,10 @@ impl ScopeFirewall {
         windows
             .into_iter()
             .filter(|w| self.is_app_allowed(&w.app_name, &w.title))
+            .map(|mut w| {
+                w.title = scrub_network_addresses(&w.title);
+                w
+            })
             .collect()
     }
 
@@ -216,6 +407,7 @@ impl ScopeFirewall {
         mut snapshot: UiTreeSnapshot,
     ) -> Result<UiTreeSnapshot, GuardBlock> {
         self.check_target_app(&snapshot.app_name, &snapshot.title)?;
+        snapshot.title = scrub_network_addresses(&snapshot.title);
         for node in &mut snapshot.nodes {
             redact_node(node);
         }
@@ -235,9 +427,14 @@ fn is_sensitive_node(node: &UiNode) -> bool {
 }
 
 fn redact_node(node: &mut UiNode) {
+    node.name = scrub_network_addresses(&node.name);
     if is_sensitive_node(node) && node.value.is_some() {
         node.value = Some("[REDACTED]".to_string());
         node.value_redacted = true;
+    } else if !node.value_redacted {
+        if let Some(val) = node.value.as_mut() {
+            *val = scrub_network_addresses(val);
+        }
     }
     for child in &mut node.children {
         redact_node(child);
@@ -479,5 +676,92 @@ mod tests {
         assert_eq!(snap.len(), 2);
         assert_eq!(snap[0].action_kind, "click_node");
         assert_eq!(snap[1].action_kind, "scroll");
+    }
+
+    #[test]
+    fn scrub_network_addresses_redacts_ipv4_and_ipv6_preserving_versions_and_dates() {
+        assert_eq!(
+            scrub_network_addresses("http://192.168.31.42:9000/doc"),
+            "http://[ADDR-REDACTED]:9000/doc"
+        );
+        assert_eq!(
+            scrub_network_addresses("Host 10.0.0.5 connected via 198.51.100.77."),
+            "Host [ADDR-REDACTED] connected via [ADDR-REDACTED]."
+        );
+        assert_eq!(
+            scrub_network_addresses("Loopback http://[::1]:8080 and link fe80::1"),
+            "Loopback http://[ADDR-REDACTED]:8080 and link [ADDR-REDACTED]"
+        );
+        assert_eq!(
+            scrub_network_addresses("Prefix 2001:db8::1, zone [fe80::1%en0]"),
+            "Prefix [ADDR-REDACTED], zone [ADDR-REDACTED]"
+        );
+        // Preserved non-IP strings
+        assert_eq!(scrub_network_addresses("Release v1.2.3"), "Release v1.2.3");
+        assert_eq!(
+            scrub_network_addresses("Date 2026-12-29 12:34:56"),
+            "Date 2026-12-29 12:34:56"
+        );
+        assert_eq!(
+            scrub_network_addresses("Tuple 10.20.30 and 999.1.1.1"),
+            "Tuple 10.20.30 and 999.1.1.1"
+        );
+        assert_eq!(
+            scrub_network_addresses("1.2.3.4.5 and std::fmt::Debug"),
+            "1.2.3.4.5 and std::fmt::Debug"
+        );
+    }
+
+    #[test]
+    fn scope_firewall_scrubs_window_titles_and_tree_fields() {
+        let fw = ScopeFirewall::new(VisibilityScope::AppScoped {
+            allowed_apps: vec!["Chrome".into()],
+            allowed_titles: vec![],
+        });
+        let wins = fw.filter_windows(vec![WindowSummary {
+            window_id: "w1".into(),
+            app_name: "Google Chrome".into(),
+            title: "Docs - http://192.168.31.42:9000/doc".into(),
+            focused: true,
+        }]);
+        assert_eq!(wins[0].title, "Docs - http://[ADDR-REDACTED]:9000/doc");
+
+        let tree = UiTreeSnapshot {
+            window_id: "w1".into(),
+            app_name: "Google Chrome".into(),
+            title: "Admin 10.0.0.5".into(),
+            captured_at_ms: 0,
+            nodes: vec![
+                UiNode {
+                    id: "addr".into(),
+                    role: "AXTextField".into(),
+                    name: "Server fe80::1".into(),
+                    value: Some("http://[::1]:8080/api".into()),
+                    value_redacted: false,
+                    enabled: true,
+                    bounds: None,
+                    children: vec![],
+                },
+                UiNode {
+                    id: "pw".into(),
+                    role: "AXSecureTextField".into(),
+                    name: "Password".into(),
+                    value: Some("secret-198.51.100.77".into()),
+                    value_redacted: false,
+                    enabled: true,
+                    bounds: None,
+                    children: vec![],
+                },
+            ],
+        };
+        let sanitized = fw.filter_and_redact_tree(tree).unwrap();
+        assert_eq!(sanitized.title, "Admin [ADDR-REDACTED]");
+        assert_eq!(sanitized.nodes[0].name, "Server [ADDR-REDACTED]");
+        assert_eq!(
+            sanitized.nodes[0].value.as_deref(),
+            Some("http://[ADDR-REDACTED]:8080/api")
+        );
+        assert_eq!(sanitized.nodes[1].value.as_deref(), Some("[REDACTED]"));
+        assert!(sanitized.nodes[1].value_redacted);
     }
 }

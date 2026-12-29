@@ -1,20 +1,26 @@
 //! `taodive` — Open-source Skydive-style remote-brain desktop body CLI & MCP server.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use taodive_guard::{now_ms, ApprovalGate, AuditRing, EmergencyStop, ScopeFirewall, TakeoverLease};
-use taodive_os::{default_operator, DesktopOperator, PortablePaths};
+use taodive_os::{default_operator, DesktopOperator, NodeCredentials, PortablePaths};
 use taodive_protocol::{
     mcp_tools_manifest, resolve_active_tier, AtomicStep, BatchPlan, BatchReport, DiveHello,
-    JsonRpcRequest, JsonRpcResponse, ModelRouterConfig, StepAssertion, VisibilityScope,
-    MCP_PROTOCOL_VERSION, PROTOCOL_VERSION,
+    JsonRpcRequest, JsonRpcResponse, ModelRouterConfig, ModelSourceTier, StepAssertion,
+    VisibilityScope, MCP_PROTOCOL_VERSION, PROTOCOL_VERSION,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{client::IntoClientRequest, Message},
+};
+
+const RECONNECT_BACKOFF_SECS: &[u64] = &[1, 2, 5];
 
 #[derive(Parser)]
 #[command(
@@ -49,6 +55,15 @@ enum Commands {
         #[arg(long)]
         full_desktop: bool,
     },
+    /// Pair this machine with a Taonex Remote Brain using an 8-character one-time code.
+    Pair {
+        #[arg(long)]
+        url: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        portable: bool,
+    },
     /// Run a standalone MCP 2025-06-18 stdio JSON-RPC server (fail-closed unless --allow-app or --full-desktop).
     Mcp {
         #[arg(long)]
@@ -63,13 +78,15 @@ enum Commands {
     /// Connect outbound over TLS WSS (443) to a Taonex Remote Brain with zero inbound ports.
     Connect {
         #[arg(long)]
-        url: String,
-        #[arg(long, default_value = "my-pc")]
-        name: String,
+        url: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
         #[arg(long, default_value = "TAONEX_DIVE_TOKEN")]
         token_env: String,
         #[arg(long)]
         pair: Option<String>,
+        #[arg(long)]
+        once: bool,
         #[arg(long)]
         portable: bool,
         #[arg(long)]
@@ -101,7 +118,31 @@ fn build_scope(allow_app: Vec<String>, full_desktop: bool) -> VisibilityScope {
     }
 }
 
+fn active_model_tier_name(tier: Option<&ModelSourceTier>) -> Option<&'static str> {
+    match tier {
+        Some(ModelSourceTier::TaonexPlatformCredits { .. }) => Some("taonex_platform_credits"),
+        Some(ModelSourceTier::TaonexVaultByok { .. }) => Some("taonex_vault_byok"),
+        Some(ModelSourceTier::LocalModelEndpoint { .. }) => Some("local_model_endpoint"),
+        None => None,
+    }
+}
+
+fn normalize_http_and_ws_bases(raw: &str) -> Result<(String, String)> {
+    let parsed = url::Url::parse(raw.trim()).context("invalid --url")?;
+    let host = parsed.host_str().context("--url missing host")?;
+    let (http_scheme, ws_scheme) = match parsed.scheme() {
+        "https" | "wss" => ("https", "wss"),
+        "http" | "ws" => ("http", "ws"),
+        other => anyhow::bail!("unsupported URL scheme: {other} (expected http/https/ws/wss)"),
+    };
+    let port_suffix = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
+    let http_base = format!("{http_scheme}://{host}{port_suffix}");
+    let ws_base = format!("{ws_scheme}://{host}{port_suffix}");
+    Ok((http_base, ws_base))
+}
+
 struct Runtime {
+    node_name: String,
     paths: PortablePaths,
     operator: Box<dyn DesktopOperator>,
     stop: EmergencyStop,
@@ -114,11 +155,13 @@ struct Runtime {
 
 impl Runtime {
     fn new(
+        node_name: impl Into<String>,
         paths: PortablePaths,
         operator: Box<dyn DesktopOperator>,
         scope: VisibilityScope,
     ) -> Self {
         Self {
+            node_name: node_name.into(),
             paths,
             operator,
             stop: EmergencyStop::new(),
@@ -141,6 +184,26 @@ impl Runtime {
         Ok(())
     }
 
+    fn handle_server_push(&self, v: &Value) -> bool {
+        if v.get("type").and_then(|t| t.as_str()) == Some("dive.grant_approval") {
+            if let Some(tok) = v.get("token").and_then(|t| t.as_str()) {
+                if !tok.is_empty() {
+                    let ttl_ms = v
+                        .get("ttl_ms")
+                        .and_then(|t| t.as_u64())
+                        .unwrap_or(60_000)
+                        .min(3_600_000);
+                    self.approvals
+                        .issue_token(tok, now_ms().saturating_add(ttl_ms));
+                    self.audit
+                        .record(now_ms(), "grant_approval", "*", 0, "issued");
+                }
+            }
+            return true;
+        }
+        false
+    }
+
     fn handle_tool_call(&self, name: &str, args: &Value) -> Result<Value, String> {
         match name {
             "dive_status" => {
@@ -152,13 +215,12 @@ impl Runtime {
                     .clone();
                 let active_tier = resolve_active_tier(&self.router, false, false);
                 Ok(json!({
-                    "protocol_version": PROTOCOL_VERSION,
-                    "backend": self.operator.backend_name(),
-                    "portable": self.paths.portable,
-                    "stopped": self.stop.is_tripped() || self.paths.read_stop_flag().is_some(),
+                    "machine": self.node_name,
+                    "online": true,
+                    "os": std::env::consts::OS,
                     "scope": scope,
-                    "model_router": self.router,
-                    "active_model_tier": active_tier,
+                    "stopped": self.stop.is_tripped() || self.paths.read_stop_flag().is_some(),
+                    "active_model_tier": active_model_tier_name(active_tier.as_ref()),
                     "audit_entries": self.audit.len(),
                 }))
             }
@@ -458,19 +520,134 @@ async fn run_mcp_stdio(rt: Arc<Runtime>) -> Result<()> {
     Ok(())
 }
 
-async fn run_connect(
+async fn run_pair(paths: &PortablePaths, raw_url: &str, name: &str) -> Result<()> {
+    let (http_base, ws_base) = normalize_http_and_ws_bases(raw_url)?;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .context("build HTTP client")?;
+
+    let req_url = format!("{http_base}/v1/dive/pairings/request");
+    let req_resp = client
+        .post(&req_url)
+        .json(&json!({
+            "name": name,
+            "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+        }))
+        .send()
+        .await
+        .with_context(|| format!("POST {req_url}"))?;
+    if !req_resp.status().is_success() {
+        let status = req_resp.status();
+        let body = req_resp.text().await.unwrap_or_default();
+        anyhow::bail!("pairing request failed ({status}): {body}");
+    }
+    let req_json: Value = req_resp.json().await.context("parse pairing response")?;
+    let code = req_json
+        .get("code")
+        .or_else(|| req_json.get("pair_code"))
+        .and_then(|v| v.as_str())
+        .context("pairing response missing `code`")?
+        .to_string();
+    let poll_token = req_json
+        .get("poll_token")
+        .and_then(|v| v.as_str())
+        .map(String::from);
+    let pairing_id = req_json
+        .get("pairing_id")
+        .or_else(|| req_json.get("id"))
+        .and_then(|v| v.as_str())
+        .map(String::from);
+
+    println!("Pairing code: {code}");
+    println!("Approve this code in Taonex Cloud to link machine \"{name}\". Waiting...");
+
+    let poll_url = format!("{http_base}/v1/dive/pairings/poll");
+    let mut poll_body = serde_json::Map::new();
+    poll_body.insert("code".to_string(), Value::String(code.clone()));
+    if let Some(pt) = poll_token {
+        poll_body.insert("poll_token".to_string(), Value::String(pt));
+    }
+    if let Some(pid) = pairing_id {
+        poll_body.insert("pairing_id".to_string(), Value::String(pid));
+    }
+    let poll_payload = Value::Object(poll_body);
+
+    loop {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let poll_resp = client
+            .post(&poll_url)
+            .json(&poll_payload)
+            .send()
+            .await
+            .with_context(|| format!("POST {poll_url}"))?;
+        if !poll_resp.status().is_success() {
+            let status = poll_resp.status();
+            let body = poll_resp.text().await.unwrap_or_default();
+            anyhow::bail!("pairing poll failed ({status}): {body}");
+        }
+        let body: Value = poll_resp.json().await.context("parse poll response")?;
+        let status = body
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("pending");
+        let approved = status.eq_ignore_ascii_case("approved")
+            || body
+                .get("approved")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+        if status.eq_ignore_ascii_case("expired")
+            || status.eq_ignore_ascii_case("denied")
+            || status.eq_ignore_ascii_case("rejected")
+        {
+            anyhow::bail!("pairing {status}");
+        }
+        if approved {
+            let token = body
+                .get("token")
+                .or_else(|| body.get("node_token"))
+                .and_then(|v| v.as_str())
+                .context("approved pairing response missing `token`")?
+                .to_string();
+            let wss_url = body
+                .get("wss_url")
+                .or_else(|| body.get("ws_url"))
+                .or_else(|| body.get("url"))
+                .and_then(|v| v.as_str())
+                .map(String::from)
+                .unwrap_or_else(|| format!("{ws_base}/v1/dive/ws"));
+            let creds = NodeCredentials {
+                url: wss_url.clone(),
+                name: name.to_string(),
+                token,
+            };
+            paths.save_node_credentials(&creds)?;
+            println!(
+                "Paired machine \"{}\" and saved credentials to {}",
+                creds.name,
+                paths.node_credentials_path().display()
+            );
+            return Ok(());
+        }
+    }
+}
+
+async fn connect_session(
     rt: Arc<Runtime>,
     wss_url: &str,
-    node_name: &str,
-    token_env: &str,
+    token: Option<&str>,
     pair_code: Option<String>,
 ) -> Result<()> {
-    let parsed = url::Url::parse(wss_url).context("invalid --url")?;
-    if parsed.scheme() != "wss" && parsed.scheme() != "ws" {
-        anyhow::bail!("--url must use wss:// (or ws:// for local testing)");
+    let mut request = wss_url.into_client_request().context("build WSS request")?;
+    if let Some(tok) = token.filter(|s| !s.is_empty()) {
+        let header_val = format!("Bearer {tok}")
+            .parse()
+            .context("invalid Authorization header value")?;
+        request.headers_mut().insert("Authorization", header_val);
     }
-    let _token = std::env::var(token_env).ok();
-    let (ws, _) = connect_async(wss_url)
+
+    let (ws, _) = connect_async(request)
         .await
         .with_context(|| format!("connect outbound to {wss_url}"))?;
     let (mut sink, mut stream) = ws.split();
@@ -482,7 +659,7 @@ async fn run_connect(
         .unwrap_or_default();
     let hello = DiveHello {
         protocol_version: PROTOCOL_VERSION.to_string(),
-        node_name: node_name.to_string(),
+        node_name: rt.node_name.clone(),
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
         portable: rt.paths.portable,
@@ -499,16 +676,64 @@ async fn run_connect(
 
     while let Some(frame) = stream.next().await {
         let msg = frame?;
-        if let Message::Text(txt) = msg {
-            if let Ok(req) = serde_json::from_str::<JsonRpcRequest>(&txt) {
-                if let Some(resp) = rt.handle_rpc(req) {
-                    sink.send(Message::Text(serde_json::to_string(&resp)?.into()))
-                        .await?;
+        match msg {
+            Message::Text(txt) => {
+                if let Ok(val) = serde_json::from_str::<Value>(&txt) {
+                    if rt.handle_server_push(&val) {
+                        continue;
+                    }
+                    if let Ok(req) = serde_json::from_value::<JsonRpcRequest>(val) {
+                        if let Some(resp) = rt.handle_rpc(req) {
+                            sink.send(Message::Text(serde_json::to_string(&resp)?.into()))
+                                .await?;
+                        }
+                    }
                 }
             }
+            Message::Close(_) => break,
+            _ => {}
         }
     }
     Ok(())
+}
+
+async fn run_connect(
+    rt: Arc<Runtime>,
+    wss_url: &str,
+    token: Option<&str>,
+    pair_code: Option<String>,
+    once: bool,
+) -> Result<()> {
+    let parsed = url::Url::parse(wss_url).context("invalid --url")?;
+    if parsed.scheme() != "wss" && parsed.scheme() != "ws" {
+        anyhow::bail!("--url must use wss:// (or ws:// for local testing)");
+    }
+
+    let mut attempt = 0usize;
+    loop {
+        match connect_session(Arc::clone(&rt), wss_url, token, pair_code.clone()).await {
+            Ok(()) => {
+                if once {
+                    return Ok(());
+                }
+                attempt = 0;
+            }
+            Err(err) => {
+                if once {
+                    return Err(err);
+                }
+                let delay = RECONNECT_BACKOFF_SECS[attempt.min(RECONNECT_BACKOFF_SECS.len() - 1)];
+                eprintln!("taodive connect error: {err:#}; reconnecting in {delay}s");
+                tokio::time::sleep(Duration::from_secs(delay)).await;
+                attempt = attempt.saturating_add(1);
+                continue;
+            }
+        }
+        let delay = RECONNECT_BACKOFF_SECS[attempt.min(RECONNECT_BACKOFF_SECS.len() - 1)];
+        eprintln!("taodive disconnected; reconnecting in {delay}s");
+        tokio::time::sleep(Duration::from_secs(delay)).await;
+        attempt = attempt.saturating_add(1);
+    }
 }
 
 #[tokio::main]
@@ -573,6 +798,15 @@ async fn main() -> Result<()> {
                 }))?
             );
         }
+        Commands::Pair {
+            url,
+            name,
+            portable,
+        } => {
+            let paths = PortablePaths::resolve(portable)?;
+            paths.ensure_dir()?;
+            run_pair(&paths, &url, &name).await?;
+        }
         Commands::Mcp {
             portable,
             mock,
@@ -581,7 +815,12 @@ async fn main() -> Result<()> {
         } => {
             let paths = PortablePaths::resolve(portable)?;
             paths.ensure_dir()?;
+            let node_name = paths
+                .load_node_credentials()
+                .map(|c| c.name)
+                .unwrap_or_else(|| "local-mcp".to_string());
             let rt = Arc::new(Runtime::new(
+                node_name,
                 paths,
                 default_operator(mock),
                 build_scope(allow_app, full_desktop),
@@ -593,6 +832,7 @@ async fn main() -> Result<()> {
             name,
             token_env,
             pair,
+            once,
             portable,
             mock,
             allow_app,
@@ -600,13 +840,143 @@ async fn main() -> Result<()> {
         } => {
             let paths = PortablePaths::resolve(portable)?;
             paths.ensure_dir()?;
+            let saved = paths.load_node_credentials();
+            let wss_url = url
+                .or_else(|| saved.as_ref().map(|c| c.url.clone()))
+                .context("missing --url (run `taodive pair` first or pass --url)")?;
+            let node_name = name
+                .or_else(|| saved.as_ref().map(|c| c.name.clone()))
+                .unwrap_or_else(|| "my-pc".to_string());
+            let token = std::env::var(&token_env)
+                .ok()
+                .filter(|s| !s.is_empty())
+                .or_else(|| saved.as_ref().map(|c| c.token.clone()))
+                .filter(|s| !s.is_empty());
             let rt = Arc::new(Runtime::new(
+                node_name,
                 paths,
                 default_operator(mock),
                 build_scope(allow_app, full_desktop),
             ));
-            run_connect(rt, &url, &name, &token_env, pair).await?;
+            run_connect(rt, &wss_url, token.as_deref(), pair, once).await?;
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use taodive_os::MockOperator;
+    use taodive_protocol::RiskClass;
+
+    fn test_runtime(name: &str) -> Runtime {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.keep();
+        let paths = PortablePaths {
+            root,
+            portable: true,
+        };
+        Runtime::new(
+            name,
+            paths,
+            Box::new(MockOperator),
+            VisibilityScope::AppScoped {
+                allowed_apps: vec!["Feishu".into()],
+                allowed_titles: vec![],
+            },
+        )
+    }
+
+    #[test]
+    fn dive_status_is_sanitized_and_omits_internal_fields() {
+        let rt = test_runtime("office-laptop");
+        let val = rt.handle_tool_call("dive_status", &json!({})).unwrap();
+        let obj = val.as_object().unwrap();
+        let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            vec![
+                "active_model_tier",
+                "audit_entries",
+                "machine",
+                "online",
+                "os",
+                "scope",
+                "stopped",
+            ]
+        );
+        assert_eq!(obj["machine"], json!("office-laptop"));
+        assert_eq!(obj["online"], json!(true));
+        assert!(obj.get("gateway_url").is_none());
+        assert!(obj.get("runtime_dir").is_none());
+        assert!(obj.get("model_router").is_none());
+        assert!(obj.get("portable").is_none());
+    }
+
+    #[test]
+    fn grant_approval_push_issues_one_time_token() {
+        let rt = test_runtime("home-mac");
+        let handled = rt.handle_server_push(&json!({
+            "type": "dive.grant_approval",
+            "token": "appr-123",
+            "ttl_ms": 60_000
+        }));
+        assert!(handled);
+        let risky = RiskClass::ConfirmRequired {
+            reason: "send external message".into(),
+        };
+        assert!(rt
+            .approvals
+            .check_and_consume(&risky, Some("appr-123"), now_ms())
+            .is_ok());
+        assert!(rt
+            .approvals
+            .check_and_consume(&risky, Some("appr-123"), now_ms())
+            .is_err());
+    }
+
+    #[test]
+    fn active_model_tier_name_returns_clean_identifiers_without_urls() {
+        let t1 = ModelSourceTier::TaonexPlatformCredits {
+            gateway_url: "https://secret.internal".into(),
+        };
+        let t2 = ModelSourceTier::TaonexVaultByok {
+            gateway_url: "https://secret.internal".into(),
+            provider_hint: Some("gemini".into()),
+        };
+        let t3 = ModelSourceTier::LocalModelEndpoint {
+            base_url: "http://127.0.0.1:11434".into(),
+            model: "qwen".into(),
+        };
+        assert_eq!(
+            active_model_tier_name(Some(&t1)),
+            Some("taonex_platform_credits")
+        );
+        assert_eq!(active_model_tier_name(Some(&t2)), Some("taonex_vault_byok"));
+        assert_eq!(
+            active_model_tier_name(Some(&t3)),
+            Some("local_model_endpoint")
+        );
+        assert_eq!(active_model_tier_name(None), None);
+    }
+
+    #[test]
+    fn normalize_http_and_ws_bases_converts_schemes() {
+        assert_eq!(
+            normalize_http_and_ws_bases("wss://taonex.cloud/v1/dive/ws").unwrap(),
+            (
+                "https://taonex.cloud".to_string(),
+                "wss://taonex.cloud".to_string()
+            )
+        );
+        assert_eq!(
+            normalize_http_and_ws_bases("http://127.0.0.1:8080/api").unwrap(),
+            (
+                "http://127.0.0.1:8080".to_string(),
+                "ws://127.0.0.1:8080".to_string()
+            )
+        );
+    }
 }
