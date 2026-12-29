@@ -1,0 +1,12 @@
+[package]
+name = "taodive-guard"
+description = "Hardware-grade local safety guardrails (EmergencyStop, TakeoverLease, ScopeFirewall, ApprovalGate, content-free AuditRing) for Taonex Dive"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+taodive-protocol = { workspace = true }
+thiserror = { workspace = true }
