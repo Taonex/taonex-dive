@@ -63,10 +63,11 @@ TAONEX_DIVE_TOKEN=<your-device-token> \
 
 | Crate | Purpose |
 | :--- | :--- |
-| `crates/dive-protocol` (`taodive-protocol`) | Wire protocol, `VisibilityScope`, `UiTreeSnapshot`, `BatchPlan`, 3-tier `ModelRouterConfig`, MCP 2025-06-18 tool schemas |
+| `crates/dive-protocol` (`taodive-protocol`) | Wire protocol, `VisibilityScope`, `UiTreeSnapshot`, `BatchPlan`, `UnitReceipt`, 3-tier `ModelRouterConfig`, MCP 2025-06-18 tool schemas |
 | `crates/dive-guard` (`taodive-guard`) | `EmergencyStop`, `TakeoverLease`, `ScopeFirewall`, fail-closed `ApprovalGate`, content-free `AuditRing` |
 | `crates/dive-os` (`taodive-os`) | Zero-admin `PortablePaths`, `DesktopOperator` trait, macOS user-space operator (window-scoped capture), deterministic `MockOperator` |
-| `crates/dive-cli` (`taodive`) | `doctor`, `scope`, `mcp`, `connect`, and `stop` CLI |
+| `crates/dive-daemon` (`taodive-daemon`) | Append-only `UnitReceiptLedger` (`.taodive/receipts/<task_id>.jsonl`) & `127.0.0.1`-only user-space `SmartBrowserRelay` (`/proxy.pac`, `/healthz`, guarded `CONNECT` & `/oauth/callback`) |
+| `crates/dive-cli` (`taodive`) | `doctor`, `scope`, `mcp`, `connect` (with optional `--browser-relay-port`), and `stop` CLI |
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for protocol details, `taonex-gate` alignment, and the mobile (Android/iOS) roadmap.
 

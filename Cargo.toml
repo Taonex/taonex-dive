@@ -4,6 +4,7 @@ members = [
     "crates/dive-protocol",
     "crates/dive-guard",
     "crates/dive-os",
+    "crates/dive-daemon",
     "crates/dive-cli",
 ]
 
@@ -32,3 +33,4 @@ tempfile = "3"
 taodive-protocol = { path = "crates/dive-protocol" }
 taodive-guard = { path = "crates/dive-guard" }
 taodive-os = { path = "crates/dive-os" }
+taodive-daemon = { path = "crates/dive-daemon" }

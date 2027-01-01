@@ -1220,10 +1220,31 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "taodive-daemon",
  "taodive-guard",
  "taodive-os",
  "taodive-protocol",
  "tempfile",
+ "tokio",
+ "tokio-tungstenite",
+ "url",
+]
+
+[[package]]
+name = "taodive-daemon"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "futures-util",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "taodive-guard",
+ "taodive-os",
+ "taodive-protocol",
+ "tempfile",
+ "thiserror",
  "tokio",
  "tokio-tungstenite",
  "url",

@@ -10,6 +10,12 @@ use serde_json::{json, Value};
 pub const PROTOCOL_VERSION: &str = "2026-12-29";
 pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
 
+/// JSON-RPC 2.0 notification method emitted when an individual task unit finishes locally.
+pub const METHOD_DIVE_UNIT_RECEIPT: &str = "dive.unit_receipt";
+
+/// JSON-RPC 2.0 notification method emitted upon WSS (re)connect to reconcile local unit checkpoints.
+pub const METHOD_DIVE_RECONCILE_UNITS: &str = "dive.reconcile_units";
+
 /// Built-in sensitive app denylist enforced in `FullDesktop` mode.
 pub const DEFAULT_SENSITIVE_APPS: &[&str] = &[
     "1Password",
@@ -184,6 +190,87 @@ pub struct AtomicStep {
     pub approval_token: Option<String>,
 }
 
+/// Idempotent unit-level checkpoint receipt persisted under
+/// `<work_dir>/.taodive/receipts/<sanitized_task_id>.jsonl` and reconciled over WSS.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UnitReceipt {
+    #[serde(alias = "taskId")]
+    pub task_id: String,
+    #[serde(alias = "unitKey")]
+    pub unit_key: String,
+    #[serde(alias = "unitIndex")]
+    pub unit_index: u32,
+    #[serde(default, alias = "inputHash")]
+    pub input_hash: String,
+    #[serde(default, alias = "outputHash")]
+    pub output_hash: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "artifactPath"
+    )]
+    pub artifact_path: Option<String>,
+    #[serde(alias = "completedAt")]
+    pub completed_at: String,
+}
+
+impl UnitReceipt {
+    pub fn new(
+        task_id: impl Into<String>,
+        unit_key: impl Into<String>,
+        unit_index: u32,
+        input_hash: impl Into<String>,
+        output_hash: impl Into<String>,
+        artifact_path: Option<String>,
+        completed_at: impl Into<String>,
+    ) -> Self {
+        Self {
+            task_id: task_id.into(),
+            unit_key: unit_key.into(),
+            unit_index,
+            input_hash: input_hash.into(),
+            output_hash: output_hash.into(),
+            artifact_path,
+            completed_at: completed_at.into(),
+        }
+    }
+}
+
+/// JSON-RPC params payload for `dive.unit_receipt`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiveUnitReceiptParams {
+    #[serde(flatten)]
+    pub receipt: UnitReceipt,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "totalUnits")]
+    pub total_units: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "unitLabel")]
+    pub unit_label: Option<String>,
+}
+
+impl DiveUnitReceiptParams {
+    pub fn new(receipt: UnitReceipt) -> Self {
+        Self {
+            receipt,
+            total_units: None,
+            unit_label: None,
+        }
+    }
+}
+
+/// JSON-RPC params payload for `dive.reconcile_units`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiveReconcileUnitsParams {
+    #[serde(alias = "taskId")]
+    pub task_id: String,
+    pub receipts: Vec<UnitReceipt>,
+    #[serde(alias = "nextUnitIndex")]
+    pub next_unit_index: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "totalUnits")]
+    pub total_units: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "unitLabel")]
+    pub unit_label: Option<String>,
+}
+
 /// Batch of micro-steps sent from the Remote Brain to minimize round-trip latency.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BatchPlan {
@@ -192,6 +279,18 @@ pub struct BatchPlan {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub window_id: Option<String>,
     pub steps: Vec<AtomicStep>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "taskId")]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "unitKey")]
+    pub unit_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "unitIndex")]
+    pub unit_index: Option<u32>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "artifactPath"
+    )]
+    pub artifact_path: Option<String>,
 }
 
 /// Result of executing a `BatchPlan`.
@@ -202,6 +301,10 @@ pub struct BatchReport {
     pub aborted_at: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub abort_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skipped_completed_unit: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit_receipt: Option<UnitReceipt>,
 }
 
 /// 3-tier model routing for visual grounding and voice STT.
@@ -302,6 +405,12 @@ pub struct DiveHello {
     pub model_router: ModelRouterConfig,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pair_code: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        alias = "completedReceipts"
+    )]
+    pub completed_receipts: Vec<UnitReceipt>,
 }
 
 /// Content-free audit entry stored in the bounded local ring buffer.
@@ -314,8 +423,8 @@ pub struct AuditEntry {
     pub outcome: String,
 }
 
-/// Standard JSON-RPC 2.0 request envelope used for both MCP stdio and remote WSS.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Standard JSON-RPC 2.0 request / notification envelope used for both MCP stdio and remote WSS.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct JsonRpcRequest {
     pub jsonrpc: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -323,6 +432,34 @@ pub struct JsonRpcRequest {
     pub method: String,
     #[serde(default)]
     pub params: Value,
+}
+
+impl JsonRpcRequest {
+    /// Builds a JSON-RPC 2.0 notification (`id` omitted).
+    pub fn notification(method: impl Into<String>, params: Value) -> Self {
+        Self {
+            jsonrpc: "2.0".to_string(),
+            id: None,
+            method: method.into(),
+            params,
+        }
+    }
+
+    /// Builds a `dive.unit_receipt` JSON-RPC 2.0 notification.
+    pub fn unit_receipt_notification(params: &DiveUnitReceiptParams) -> Self {
+        Self::notification(
+            METHOD_DIVE_UNIT_RECEIPT,
+            serde_json::to_value(params).unwrap_or(Value::Null),
+        )
+    }
+
+    /// Builds a `dive.reconcile_units` JSON-RPC 2.0 notification.
+    pub fn reconcile_units_notification(params: &DiveReconcileUnitsParams) -> Self {
+        Self::notification(
+            METHOD_DIVE_RECONCILE_UNITS,
+            serde_json::to_value(params).unwrap_or(Value::Null),
+        )
+    }
 }
 
 /// Standard JSON-RPC 2.0 response envelope.
@@ -517,6 +654,62 @@ mod tests {
                 "dive_set_scope",
                 "dive_emergency_stop",
             ]
+        );
+    }
+
+    #[test]
+    fn unit_receipt_and_jsonrpc_notifications_round_trip_snake_and_camel_case() {
+        let receipt = UnitReceipt::new(
+            "task-99",
+            "unit-18",
+            18,
+            "sha256:in-18",
+            "sha256:out-18",
+            Some("artifacts/slide-18.png".into()),
+            "2027-01-01T15:30:00.000Z",
+        );
+        let unit_notif =
+            JsonRpcRequest::unit_receipt_notification(&DiveUnitReceiptParams::new(receipt.clone()));
+        assert_eq!(unit_notif.jsonrpc, "2.0");
+        assert!(unit_notif.id.is_none());
+        assert_eq!(unit_notif.method, METHOD_DIVE_UNIT_RECEIPT);
+        assert_eq!(unit_notif.params["task_id"], json!("task-99"));
+        assert_eq!(unit_notif.params["unit_key"], json!("unit-18"));
+        assert_eq!(unit_notif.params["unit_index"], json!(18));
+
+        let reconcile_params = DiveReconcileUnitsParams {
+            task_id: "task-99".into(),
+            receipts: vec![receipt],
+            next_unit_index: 19,
+            total_units: Some(20),
+            unit_label: Some("slide".into()),
+        };
+        let reconcile_notif = JsonRpcRequest::reconcile_units_notification(&reconcile_params);
+        assert!(reconcile_notif.id.is_none());
+        assert_eq!(reconcile_notif.method, METHOD_DIVE_RECONCILE_UNITS);
+        assert_eq!(reconcile_notif.params["next_unit_index"], json!(19));
+        assert_eq!(
+            reconcile_notif.params["receipts"][0]["unit_index"],
+            json!(18)
+        );
+
+        // Deserializes camelCase payloads from TypeScript control-plane seamlessly
+        let from_camel: UnitReceipt = serde_json::from_value(json!({
+            "taskId": "task-99",
+            "unitKey": "unit-19",
+            "unitIndex": 19,
+            "inputHash": "in-19",
+            "outputHash": "out-19",
+            "artifactPath": "artifacts/slide-19.png",
+            "completedAt": "2027-01-01T15:31:00.000Z"
+        }))
+        .unwrap();
+        assert_eq!(from_camel.task_id, "task-99");
+        assert_eq!(from_camel.unit_key, "unit-19");
+        assert_eq!(from_camel.unit_index, 19);
+        assert_eq!(
+            from_camel.artifact_path.as_deref(),
+            Some("artifacts/slide-19.png")
         );
     }
 }

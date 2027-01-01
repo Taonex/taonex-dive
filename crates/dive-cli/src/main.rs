@@ -7,12 +7,16 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
+use taodive_daemon::{
+    discover_work_dir_ledgers, now_iso8601, SmartBrowserRelay, SmartBrowserRelayConfig,
+    UnitReceiptLedger,
+};
 use taodive_guard::{now_ms, ApprovalGate, AuditRing, EmergencyStop, ScopeFirewall, TakeoverLease};
-use taodive_os::{default_operator, DesktopOperator, NodeCredentials, PortablePaths};
+use taodive_os::{default_operator, sha256_hex, DesktopOperator, NodeCredentials, PortablePaths};
 use taodive_protocol::{
     mcp_tools_manifest, resolve_active_tier, AtomicStep, BatchPlan, BatchReport, DiveHello,
     JsonRpcRequest, JsonRpcResponse, ModelRouterConfig, ModelSourceTier, StepAssertion,
-    VisibilityScope, MCP_PROTOCOL_VERSION, PROTOCOL_VERSION,
+    UnitReceipt, VisibilityScope, MCP_PROTOCOL_VERSION, PROTOCOL_VERSION,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio_tungstenite::{
@@ -95,6 +99,13 @@ enum Commands {
         allow_app: Vec<String>,
         #[arg(long)]
         full_desktop: bool,
+        /// Optional local 127.0.0.1-only Smart Browser Relay port (off unless requested).
+        #[arg(
+            long = "browser-relay-port",
+            value_name = "PORT",
+            env = "TAODIVE_BROWSER_RELAY_PORT"
+        )]
+        browser_relay_port: Option<u16>,
     },
     /// Immediately write the local emergency-stop flag to pause running mcp/connect loops.
     Stop {
@@ -151,6 +162,7 @@ struct Runtime {
     approvals: ApprovalGate,
     audit: AuditRing,
     router: ModelRouterConfig,
+    pending_notifications: Mutex<Vec<JsonRpcRequest>>,
 }
 
 impl Runtime {
@@ -170,7 +182,50 @@ impl Runtime {
             approvals: ApprovalGate::new(),
             audit: AuditRing::default(),
             router: ModelRouterConfig::default(),
+            pending_notifications: Mutex::new(Vec::new()),
         }
+    }
+
+    fn work_dir(&self) -> std::path::PathBuf {
+        if self.paths.root.file_name().and_then(|s| s.to_str()) == Some(".taodive") {
+            self.paths
+                .root
+                .parent()
+                .map(std::path::Path::to_path_buf)
+                .unwrap_or_else(|| self.paths.root.clone())
+        } else {
+            self.paths.root.clone()
+        }
+    }
+
+    fn reconcile_notifications(&self) -> (Vec<UnitReceipt>, Vec<JsonRpcRequest>) {
+        let Ok(ledgers) = discover_work_dir_ledgers(self.work_dir()) else {
+            return (Vec::new(), Vec::new());
+        };
+        let mut all_receipts = Vec::new();
+        let mut notifications = Vec::with_capacity(ledgers.len());
+        for ledger in ledgers {
+            let receipts = ledger.receipts();
+            if receipts.is_empty() {
+                continue;
+            }
+            all_receipts.extend(receipts);
+            notifications.push(ledger.build_reconcile_notification(None, None));
+        }
+        (all_receipts, notifications)
+    }
+
+    fn queue_notification(&self, notif: JsonRpcRequest) {
+        if let Ok(mut q) = self.pending_notifications.lock() {
+            q.push(notif);
+        }
+    }
+
+    fn drain_pending_notifications(&self) -> Vec<JsonRpcRequest> {
+        self.pending_notifications
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default()
     }
 
     fn check_guards(&self) -> Result<(), String> {
@@ -373,6 +428,36 @@ impl Runtime {
             fw.check_target_app(&plan.target_app, "")
                 .map_err(|e| e.to_string())?;
         }
+
+        let unit_ledger = match (plan.task_id.as_deref(), plan.unit_key.as_deref()) {
+            (Some(task_id), Some(unit_key))
+                if !task_id.trim().is_empty() && !unit_key.trim().is_empty() =>
+            {
+                let ledger =
+                    UnitReceiptLedger::open(self.work_dir(), task_id).map_err(|e| e.to_string())?;
+                if let Some(existing) = ledger.get_receipt(unit_key) {
+                    self.audit.record(
+                        now_ms(),
+                        "batch_unit_skipped",
+                        &plan.target_app,
+                        0,
+                        "already_completed",
+                    );
+                    return Ok(serde_json::to_value(BatchReport {
+                        plan_id: plan.plan_id.clone(),
+                        executed_steps: 0,
+                        aborted_at: None,
+                        abort_reason: None,
+                        skipped_completed_unit: true,
+                        unit_receipt: Some(existing),
+                    })
+                    .unwrap());
+                }
+                Some((ledger, unit_key.to_string()))
+            }
+            _ => None,
+        };
+
         let mut executed = 0usize;
         for (idx, step) in plan.steps.iter().enumerate() {
             if let Err(e) = self.check_guards() {
@@ -381,6 +466,8 @@ impl Runtime {
                     executed_steps: executed,
                     aborted_at: Some(idx),
                     abort_reason: Some(e),
+                    skipped_completed_unit: false,
+                    unit_receipt: None,
                 })
                 .unwrap());
             }
@@ -401,6 +488,8 @@ impl Runtime {
                     executed_steps: executed,
                     aborted_at: Some(idx),
                     abort_reason: Some(e.to_string()),
+                    skipped_completed_unit: false,
+                    unit_receipt: None,
                 })
                 .unwrap());
             }
@@ -410,6 +499,8 @@ impl Runtime {
                     executed_steps: executed,
                     aborted_at: Some(idx),
                     abort_reason: Some(e),
+                    skipped_completed_unit: false,
+                    unit_receipt: None,
                 })
                 .unwrap());
             }
@@ -424,11 +515,44 @@ impl Runtime {
                 .record(now_ms(), "batch_step", &plan.target_app, char_count, "ok");
             executed += 1;
         }
+
+        let recorded_receipt = if let Some((ledger, unit_key)) = unit_ledger {
+            let unit_index = plan.unit_index.unwrap_or_else(|| ledger.next_unit_index());
+            let steps_bytes = serde_json::to_vec(&plan.steps).unwrap_or_default();
+            let input_hash = format!("sha256:{}", sha256_hex(&steps_bytes));
+            let output_hash = format!(
+                "sha256:{}",
+                sha256_hex(format!("{}:{executed}", plan.plan_id).as_bytes())
+            );
+            let receipt = UnitReceipt::new(
+                ledger.task_id(),
+                unit_key,
+                unit_index,
+                input_hash,
+                output_hash,
+                plan.artifact_path.clone(),
+                now_iso8601(),
+            );
+            ledger
+                .record_receipt(receipt.clone())
+                .map_err(|e| e.to_string())?;
+            self.queue_notification(UnitReceiptLedger::build_unit_receipt_notification(
+                receipt.clone(),
+                None,
+                None,
+            ));
+            Some(receipt)
+        } else {
+            None
+        };
+
         Ok(serde_json::to_value(BatchReport {
             plan_id: plan.plan_id.clone(),
             executed_steps: executed,
             aborted_at: None,
             abort_reason: None,
+            skipped_completed_unit: false,
+            unit_receipt: recorded_receipt,
         })
         .unwrap())
     }
@@ -657,6 +781,7 @@ async fn connect_session(
         .lock()
         .map(|f| f.scope().clone())
         .unwrap_or_default();
+    let (completed_receipts, reconcile_notifications) = rt.reconcile_notifications();
     let hello = DiveHello {
         protocol_version: PROTOCOL_VERSION.to_string(),
         node_name: rt.node_name.clone(),
@@ -666,6 +791,7 @@ async fn connect_session(
         scope,
         model_router: rt.router.clone(),
         pair_code,
+        completed_receipts,
     };
     sink.send(Message::Text(
         json!({ "type": "dive.hello", "payload": hello })
@@ -673,6 +799,12 @@ async fn connect_session(
             .into(),
     ))
     .await?;
+
+    // Reconcile all locally persisted unit checkpoints immediately on (re)connect BEFORE resuming work.
+    for notif in reconcile_notifications {
+        sink.send(Message::Text(serde_json::to_string(&notif)?.into()))
+            .await?;
+    }
 
     while let Some(frame) = stream.next().await {
         let msg = frame?;
@@ -683,7 +815,12 @@ async fn connect_session(
                         continue;
                     }
                     if let Ok(req) = serde_json::from_value::<JsonRpcRequest>(val) {
-                        if let Some(resp) = rt.handle_rpc(req) {
+                        let resp = rt.handle_rpc(req);
+                        for notif in rt.drain_pending_notifications() {
+                            sink.send(Message::Text(serde_json::to_string(&notif)?.into()))
+                                .await?;
+                        }
+                        if let Some(resp) = resp {
                             sink.send(Message::Text(serde_json::to_string(&resp)?.into()))
                                 .await?;
                         }
@@ -837,6 +974,7 @@ async fn main() -> Result<()> {
             mock,
             allow_app,
             full_desktop,
+            browser_relay_port,
         } => {
             let paths = PortablePaths::resolve(portable)?;
             paths.ensure_dir()?;
@@ -852,6 +990,25 @@ async fn main() -> Result<()> {
                 .filter(|s| !s.is_empty())
                 .or_else(|| saved.as_ref().map(|c| c.token.clone()))
                 .filter(|s| !s.is_empty());
+
+            // Optional 127.0.0.1-only user-space Smart Browser Relay (off unless requested).
+            let _browser_relay = if let Some(relay_port) = browser_relay_port {
+                let mut relay_cfg = SmartBrowserRelayConfig::new(relay_port);
+                if let Ok(parsed_url) = url::Url::parse(&wss_url) {
+                    if let Some(host) = parsed_url.host_str() {
+                        relay_cfg = relay_cfg.with_extra_domain(host);
+                    }
+                }
+                let handle = SmartBrowserRelay::start(relay_cfg).await?;
+                eprintln!(
+                    "taodive smart browser relay listening on http://127.0.0.1:{}/proxy.pac",
+                    handle.port()
+                );
+                Some(handle)
+            } else {
+                None
+            };
+
             let rt = Arc::new(Runtime::new(
                 node_name,
                 paths,
@@ -978,5 +1135,204 @@ mod tests {
                 "ws://127.0.0.1:8080".to_string()
             )
         );
+    }
+
+    #[test]
+    fn cli_connect_browser_relay_port_is_off_by_default_and_parses_explicit_port() {
+        let default_cli =
+            Cli::try_parse_from(["taodive", "connect", "--url", "wss://taonex.cloud/v1/dive"])
+                .unwrap();
+        match default_cli.cmd {
+            Commands::Connect {
+                browser_relay_port, ..
+            } => assert_eq!(browser_relay_port, None),
+            _ => panic!("expected Connect command"),
+        }
+
+        let relay_cli = Cli::try_parse_from([
+            "taodive",
+            "connect",
+            "--url",
+            "wss://taonex.cloud/v1/dive",
+            "--browser-relay-port",
+            "18080",
+        ])
+        .unwrap();
+        match relay_cli.cmd {
+            Commands::Connect {
+                browser_relay_port, ..
+            } => assert_eq!(browser_relay_port, Some(18080)),
+            _ => panic!("expected Connect command"),
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_session_reconciles_units_1_to_18_over_ws_before_resuming_unit_19() {
+        use std::net::Ipv4Addr;
+        use taodive_protocol::{
+            InstantVerb, METHOD_DIVE_RECONCILE_UNITS, METHOD_DIVE_UNIT_RECEIPT,
+        };
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+
+        let dir = tempfile::tempdir().unwrap();
+        let work_dir = dir.path().to_path_buf();
+        let paths = PortablePaths {
+            root: work_dir.join(".taodive"),
+            portable: true,
+        };
+
+        // Pre-record completed units 1..=18 prior to simulated disconnect.
+        let ledger = UnitReceiptLedger::open(&work_dir, "task-resume-20").unwrap();
+        for idx in 1..=18u32 {
+            ledger
+                .record_receipt(UnitReceipt::new(
+                    "task-resume-20",
+                    format!("unit-{idx}"),
+                    idx,
+                    format!("in-{idx}"),
+                    format!("out-{idx}"),
+                    None,
+                    now_iso8601(),
+                ))
+                .unwrap();
+        }
+        drop(ledger);
+
+        // Start a local WebSocket remote-brain harness on 127.0.0.1:0.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(tcp).await.unwrap();
+
+            // 1. First message: dive.hello carrying completed_receipts.
+            let hello_raw = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let hello_val: Value = serde_json::from_str(&hello_raw).unwrap();
+            assert_eq!(hello_val["type"], json!("dive.hello"));
+            assert_eq!(
+                hello_val["payload"]["completed_receipts"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                18
+            );
+
+            // 2. Second message (before any tool call!): dive.reconcile_units with next_unit_index == 19.
+            let reconcile_raw = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let reconcile_val: Value = serde_json::from_str(&reconcile_raw).unwrap();
+            assert_eq!(reconcile_val["method"], json!(METHOD_DIVE_RECONCILE_UNITS));
+            assert_eq!(reconcile_val["params"]["task_id"], json!("task-resume-20"));
+            assert_eq!(reconcile_val["params"]["next_unit_index"], json!(19));
+
+            // 3. Re-sending already-completed unit-18 is skipped idempotently locally.
+            ws.send(Message::Text(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": "call-18",
+                    "method": "tools/call",
+                    "params": {
+                        "name": "dive_exec_batch",
+                        "arguments": {
+                            "plan": {
+                                "plan_id": "p-18",
+                                "target_app": "Feishu",
+                                "task_id": "task-resume-20",
+                                "unit_key": "unit-18",
+                                "unit_index": 18,
+                                "steps": [{
+                                    "verb": { "verb": "focus_app", "app_name": "Feishu" }
+                                }]
+                            }
+                        }
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            let resp18_raw = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let resp18: Value = serde_json::from_str(&resp18_raw).unwrap();
+            assert_eq!(resp18["id"], json!("call-18"));
+            assert_eq!(
+                resp18["result"]["structuredContent"]["skipped_completed_unit"],
+                json!(true)
+            );
+            assert_eq!(
+                resp18["result"]["structuredContent"]["executed_steps"],
+                json!(0)
+            );
+
+            // 4. Sending fresh unit-19 executes, emits dive.unit_receipt notification, and returns BatchReport.
+            let step19 = AtomicStep {
+                assertions: vec![],
+                verb: InstantVerb::FocusApp {
+                    app_name: "Feishu".into(),
+                },
+                risk: RiskClass::Standard,
+                approval_token: None,
+            };
+            ws.send(Message::Text(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": "call-19",
+                    "method": "tools/call",
+                    "params": {
+                        "name": "dive_exec_batch",
+                        "arguments": {
+                            "plan": {
+                                "plan_id": "p-19",
+                                "target_app": "Feishu",
+                                "task_id": "task-resume-20",
+                                "unit_key": "unit-19",
+                                "unit_index": 19,
+                                "steps": [step19]
+                            }
+                        }
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            let notif19_raw = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let notif19: Value = serde_json::from_str(&notif19_raw).unwrap();
+            assert_eq!(notif19["method"], json!(METHOD_DIVE_UNIT_RECEIPT));
+            assert_eq!(notif19["params"]["unit_key"], json!("unit-19"));
+            assert_eq!(notif19["params"]["unit_index"], json!(19));
+
+            let resp19_raw = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let resp19: Value = serde_json::from_str(&resp19_raw).unwrap();
+            assert_eq!(resp19["id"], json!("call-19"));
+            assert_eq!(
+                resp19["result"]["structuredContent"]["executed_steps"],
+                json!(1)
+            );
+
+            let _ = ws.close(None).await;
+        });
+
+        let rt = Arc::new(Runtime::new(
+            "home-laptop",
+            paths,
+            Box::new(MockOperator),
+            VisibilityScope::AppScoped {
+                allowed_apps: vec!["Feishu".into()],
+                allowed_titles: vec![],
+            },
+        ));
+        let ws_url = format!("ws://{addr}/v1/dive/ws");
+        connect_session(Arc::clone(&rt), &ws_url, Some("tok_test"), None)
+            .await
+            .unwrap();
+        server_task.await.unwrap();
+
+        let final_ledger = UnitReceiptLedger::open(&work_dir, "task-resume-20").unwrap();
+        assert!(final_ledger.is_unit_completed("unit-19"));
+        assert_eq!(final_ledger.next_unit_index(), 20);
     }
 }

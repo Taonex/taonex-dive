@@ -17,9 +17,10 @@ Enable a single remote AI brain (Taonex Cloud, accessible by voice from any phon
                            │  Outbound-only 443 WSS (no open ports)
                            ▼
                [taodive on Office / Home PC]
-                 ├─ dive-guard: EmergencyStop · TakeoverLease · ScopeFirewall · ApprovalGate · AuditRing
-                 ├─ dive-os:    PortablePaths · Accessibility Tree · Window-Scoped Capture
-                 └─ dive-cli:   mcp (local) | connect (remote) | scope | doctor | stop
+                 ├─ dive-guard:  EmergencyStop · TakeoverLease · ScopeFirewall · ApprovalGate · AuditRing
+                 ├─ dive-os:     PortablePaths · Accessibility Tree · Window-Scoped Capture
+                 ├─ dive-daemon: UnitReceiptLedger (.taodive/receipts/*.jsonl) · 127.0.0.1 SmartBrowserRelay (/proxy.pac)
+                 └─ dive-cli:    mcp (local) | connect (remote + --browser-relay-port) | scope | doctor | stop
 ```
 
 ## 2. Why Pure-Rust + Zero-Admin + App-Scoped?
